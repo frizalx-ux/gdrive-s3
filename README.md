@@ -1,3 +1,8 @@
+> **Fork notice:** This is fx-studio's modified fork of
+> [Solusi-Koding/gdrive-s3](https://github.com/Solusi-Koding/gdrive-s3) (AGPL-3.0),
+> operated as a small multi-tenant service at drive.fx-studio.web.id.
+> See [FORK.md](FORK.md) for attribution and everything that differs from upstream.
+
 # gdrive-s3
 
 Self-hosted S3-compatible object storage that keeps its data in Google Drive. Connect as many Google accounts as you like and gdrive-s3 pools their free space into one bucket store that works with the AWS CLI, rclone, restic, and any S3 SDK.
