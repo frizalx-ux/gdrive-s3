@@ -164,6 +164,41 @@ fn map_body_error(err: anyhow::Error) -> S3Error {
     }
 }
 
+/// Settings key holding the per-user monthly data-transfer cap in bytes
+/// (`tenant_bandwidth_monthly_bytes`). Absent or non-positive means no cap.
+pub const BANDWIDTH_CAP_KEY: &str = "tenant_bandwidth_monthly_bytes";
+
+/// Current UTC month bucket (`YYYY-MM`) used to key monthly bandwidth usage.
+pub fn current_month() -> String {
+    chrono::Utc::now().format("%Y-%m").to_string()
+}
+
+fn human_bytes(n: i64) -> String {
+    const TB: i64 = 1 << 40;
+    const GB: i64 = 1 << 30;
+    const MB: i64 = 1 << 20;
+    if n >= TB && n % TB == 0 {
+        format!("{} TB", n / TB)
+    } else if n >= GB && n % GB == 0 {
+        format!("{} GB", n / GB)
+    } else if n >= MB && n % MB == 0 {
+        format!("{} MB", n / MB)
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+fn bandwidth_limit_error(cap: i64) -> S3Error {
+    S3Error::new(
+        StatusCode::FORBIDDEN,
+        "BandwidthLimitExceeded",
+        format!(
+            "Monthly data transfer limit reached. This app is still in test phase: each account is limited to {} of data transfer per month. Please try again next month or contact the administrator.",
+            human_bytes(cap)
+        ),
+    )
+}
+
 impl Storage {
     pub fn new(db: SqlitePool, drive: Arc<Drive>) -> Self {
         Self {
@@ -247,6 +282,88 @@ impl Storage {
         ))
     }
 
+    /// The configured monthly transfer cap in bytes, if any.
+    async fn bandwidth_cap(&self) -> Option<i64> {
+        let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+            .bind(BANDWIDTH_CAP_KEY)
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten();
+        row.and_then(|(v,)| v.trim().parse::<i64>().ok())
+            .filter(|v| *v > 0)
+    }
+
+    async fn user_role(&self, user_id: &str) -> Option<String> {
+        sqlx::query_as::<_, (String,)>("SELECT role FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|(r,)| r)
+    }
+
+    /// `(bytes_up, bytes_down)` recorded for a user in one `YYYY-MM` month.
+    pub async fn bandwidth_usage(&self, user_id: &str, month: &str) -> (i64, i64) {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT bytes_up, bytes_down FROM bandwidth_usage WHERE user_id = ? AND year_month = ?",
+        )
+        .bind(user_id)
+        .bind(month)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or((0, 0))
+    }
+
+    /// Rejects with 403 when a non-admin user has already reached the monthly
+    /// transfer cap. Admins and an unset cap are never blocked.
+    async fn bandwidth_check(&self, user_id: &str) -> S3Result<()> {
+        let Some(cap) = self.bandwidth_cap().await else {
+            return Ok(());
+        };
+        if self.user_role(user_id).await.as_deref() == Some("admin") {
+            return Ok(());
+        }
+        let (up, down) = self.bandwidth_usage(user_id, &current_month()).await;
+        if up + down >= cap {
+            return Err(bandwidth_limit_error(cap));
+        }
+        Ok(())
+    }
+
+    /// Adds transferred bytes to the user's current-month counters. Best
+    /// effort: accounting failures never fail the transfer itself.
+    async fn bandwidth_record(&self, user_id: &str, up: i64, down: i64) {
+        if up <= 0 && down <= 0 {
+            return;
+        }
+        let _ = sqlx::query(
+            "INSERT INTO bandwidth_usage (user_id, year_month, bytes_up, bytes_down) VALUES (?, ?, ?, ?)
+             ON CONFLICT (user_id, year_month) DO UPDATE SET
+                 bytes_up = bytes_up + excluded.bytes_up,
+                 bytes_down = bytes_down + excluded.bytes_down",
+        )
+        .bind(user_id)
+        .bind(current_month())
+        .bind(up)
+        .bind(down)
+        .execute(&self.db)
+        .await;
+    }
+
+    async fn bucket_owner(&self, bucket: &str) -> Option<String> {
+        sqlx::query_as::<_, (String,)>("SELECT user_id FROM buckets WHERE name = ?")
+            .bind(bucket)
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|(u,)| u)
+    }
+
     /// Streams a body into Drive, spreading it over as many of the user's accounts as needed. Returns the chunks and MD5.
     pub async fn write_chunks(
         &self,
@@ -256,6 +373,7 @@ impl Storage {
         body: ByteStream,
         expected_sha256: Option<String>,
     ) -> S3Result<(Vec<Chunk>, String)> {
+        self.bandwidth_check(user_id).await?;
         let (stream, digests) = body::hashing(body, size, expected_sha256);
         if size == 0 {
             let _: Vec<_> = stream.collect().await;
@@ -312,6 +430,8 @@ impl Storage {
             }
         }
         let md5 = digests.lock().unwrap().md5.clone();
+        let written: i64 = chunks.iter().map(|c| c.size).sum();
+        self.bandwidth_record(user_id, written, 0).await;
         Ok((chunks, md5))
     }
 
@@ -541,10 +661,15 @@ impl Storage {
 
     /// Opens a lazily-chained download over the chunks covering `[start, end]` (inclusive).
     pub async fn open(&self, object: &ObjectMeta, start: u64, end: u64) -> S3Result<ByteStream> {
+        let owner = self.bucket_owner(&object.bucket).await;
+        if let Some(owner_id) = &owner {
+            self.bandwidth_check(owner_id).await?;
+        }
         let chunks = self.chunks(&object.id).await?;
         let accounts = self.account_map().await?;
         let mut plan = Vec::new();
         let mut offset = 0u64;
+        let mut served = 0u64;
         for chunk in chunks {
             let len = chunk.size as u64;
             let (c_start, c_end) = (offset, offset + len.saturating_sub(1));
@@ -562,6 +687,7 @@ impl Storage {
             } else {
                 Some((from, to))
             };
+            served += to - from + 1;
             plan.push((account, chunk.file_id, range));
         }
         if plan.is_empty() {
@@ -571,6 +697,9 @@ impl Storage {
         let mut plan = plan.into_iter();
         let (account, file_id, range) = plan.next().unwrap();
         let first = self.drive.download(&account, &file_id, range).await?;
+        if let Some(owner_id) = &owner {
+            self.bandwidth_record(owner_id, 0, served as i64).await;
+        }
         let drive = self.drive.clone();
         let rest = futures::stream::iter(plan).then(move |(account, file_id, range)| {
             let drive = drive.clone();
@@ -1260,6 +1389,105 @@ mod tests {
             metadata: BTreeMap::new(),
         }
     }
+
+    async fn set_bandwidth_cap(storage: &Storage, bytes: i64) {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(BANDWIDTH_CAP_KEY)
+        .bind(bytes.to_string())
+        .execute(&storage.db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bandwidth_counts_up_and_down() {
+        let (storage, _dir) = setup_test_storage().await;
+        seed_user_with_local_account(&storage, "alice", "alice@example.com").await;
+        storage.create_bucket("alice", "bkt").await.unwrap();
+        let meta = storage
+            .put_object("alice", "bkt", "k", 5, body(b"hello"), None, plain())
+            .await
+            .unwrap();
+        let (up, down) = storage.bandwidth_usage("alice", &current_month()).await;
+        assert_eq!((up, down), (5, 0));
+        let stream = storage.open(&meta, 0, 4).await.unwrap();
+        let got: Vec<Bytes> = stream.try_collect().await.unwrap();
+        assert_eq!(got.concat(), b"hello");
+        let (up, down) = storage.bandwidth_usage("alice", &current_month()).await;
+        assert_eq!((up, down), (5, 5));
+        // A partial range counts only the bytes in the range.
+        let stream = storage.open(&meta, 1, 2).await.unwrap();
+        let _: Vec<Bytes> = stream.try_collect().await.unwrap();
+        let (_, down) = storage.bandwidth_usage("alice", &current_month()).await;
+        assert_eq!(down, 7);
+    }
+
+    #[tokio::test]
+    async fn bandwidth_cap_blocks_transfers_when_reached() {
+        let (storage, _dir) = setup_test_storage().await;
+        seed_user_with_local_account(&storage, "alice", "alice@example.com").await;
+        storage.create_bucket("alice", "bkt").await.unwrap();
+        set_bandwidth_cap(&storage, 10).await;
+        let meta = storage
+            .put_object("alice", "bkt", "k", 6, body(b"123456"), None, plain())
+            .await
+            .unwrap();
+        // 6 up + 4 down = 10 = cap: further transfers are rejected.
+        let stream = storage.open(&meta, 0, 3).await.unwrap();
+        let _: Vec<Bytes> = stream.try_collect().await.unwrap();
+        let err = storage
+            .put_object("alice", "bkt", "k2", 1, body(b"x"), None, plain())
+            .await
+            .expect_err("upload over the cap must fail");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert!(err.message.contains("test phase"), "message: {}", err.message);
+        let err = match storage.open(&meta, 0, 0).await {
+            Ok(_) => panic!("download over the cap must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn bandwidth_cap_exempts_admins() {
+        let (storage, _dir) = setup_test_storage().await;
+        seed_user_with_local_account(&storage, "alice", "alice@example.com").await;
+        sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'alice'")
+            .execute(&storage.db)
+            .await
+            .unwrap();
+        storage.create_bucket("alice", "bkt").await.unwrap();
+        set_bandwidth_cap(&storage, 1).await;
+        // Far over the 1-byte cap, but admins are exempt.
+        storage
+            .put_object("alice", "bkt", "k", 5, body(b"hello"), None, plain())
+            .await
+            .unwrap();
+        let meta = storage.head_object("bkt", "k").await.unwrap();
+        let stream = storage.open(&meta, 0, 4).await.unwrap();
+        let got: Vec<Bytes> = stream.try_collect().await.unwrap();
+        assert_eq!(got.concat(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn bandwidth_usage_is_keyed_by_month() {
+        let (storage, _dir) = setup_test_storage().await;
+        seed_user_with_local_account(&storage, "alice", "alice@example.com").await;
+        storage.create_bucket("alice", "bkt").await.unwrap();
+        storage
+            .put_object("alice", "bkt", "k", 4, body(b"data"), None, plain())
+            .await
+            .unwrap();
+        // Current month holds the bytes; any other month reads zero, so a new
+        // month starts every user from a clean slate.
+        let (up, _) = storage.bandwidth_usage("alice", &current_month()).await;
+        assert_eq!(up, 4);
+        assert_eq!(storage.bandwidth_usage("alice", "1999-01").await, (0, 0));
+        assert_eq!(storage.bandwidth_usage("alice", "2999-12").await, (0, 0));
+    }
+
 
     #[tokio::test]
     async fn replaced_chunks_wait_for_gc() {

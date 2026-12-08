@@ -555,7 +555,7 @@ async fn list_objects(state: &AppState, ctx: &Ctx, bucket: &str) -> S3Result<Res
     Ok(xml(StatusCode::OK, out))
 }
 
-fn parse_range(header: &str, size: u64) -> S3Result<Option<(u64, u64)>> {
+pub(crate) fn parse_range(header: &str, size: u64) -> S3Result<Option<(u64, u64)>> {
     let invalid = || {
         S3Error::new(
             StatusCode::RANGE_NOT_SATISFIABLE,

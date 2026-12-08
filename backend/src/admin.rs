@@ -183,7 +183,8 @@ pub async fn require_admin(req: Request, next: Next) -> Response {
 pub fn router(state: AppState) -> Router<AppState> {
     let admin_routes = Router::new()
         .route("/admin/stats", get(admin_stats))
-        .route("/admin/users", get(admin_list_users))
+        .route("/admin/users", get(admin_list_users).post(admin_create_user))
+        .route("/admin/limits", get(admin_get_limits).put(admin_put_limits))
         .route("/admin/users/{id}", patch(admin_update_user))
         .route_layer(axum::middleware::from_fn(require_admin));
 
@@ -207,6 +208,7 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(list_objects).post(upload_object).delete(delete_object),
         )
         .route("/buckets/{bucket}/download-link", post(download_link))
+        .route("/buckets/{bucket}/preview-link", post(preview_link))
         .route("/keys", get(list_keys).post(create_key))
         .route("/keys/{key}", delete(delete_key))
         .merge(admin_routes)
@@ -215,8 +217,10 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/auth/login", post(login))
         .route("/auth/register", post(register))
+        .route("/auth/google/start", get(start_google_login))
         .route("/oauth/callback", get(oauth_callback))
         .route("/buckets/{bucket}/download", get(download_object))
+        .route("/buckets/{bucket}/preview", get(preview_object))
         .merge(protected)
 }
 
@@ -535,6 +539,113 @@ async fn start_oauth(
     Ok(resp)
 }
 
+async fn start_google_login(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let ip = client_ip(&headers, peer);
+    let limit_key = format!("google-login:{ip}");
+    if state.limiter.blocked(&limit_key, 30) {
+        return Redirect::to(&format!(
+            "/login?error={}",
+            urlencoding::encode("Too many attempts. Wait a few minutes and try again.")
+        ))
+        .into_response();
+    }
+    state.limiter.hit(&limit_key, LOGIN_WINDOW);
+    let creds = state.oauth_creds().await;
+    if creds.is_none() {
+        return Redirect::to(&format!(
+            "/login?error={}",
+            urlencoding::encode("Google sign-in has not been configured on this server")
+        ))
+        .into_response();
+    }
+    state.storage.drive.set_creds(creds).await;
+    let login_state = issue_token(&state, "login", "anon", 15 * 60);
+    let url = match state
+        .storage
+        .drive
+        .auth_url(&state.cfg.oauth_redirect_uri(), &login_state)
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::error!("google login start failed: {e:#}");
+            return Redirect::to(&format!(
+                "/login?error={}",
+                urlencoding::encode("Could not start Google sign-in, try again")
+            ))
+            .into_response();
+        }
+    };
+    let mut resp = Redirect::to(&url).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        oauth_cookie(
+            &state,
+            &crate::util::sha256_hex(login_state.as_bytes()),
+            15 * 60,
+        ),
+    );
+    resp
+}
+
+/// Invite-only gate for Google sign-in: the Google identity must map to an
+/// existing, enabled user row. Nothing is auto-provisioned here.
+async fn resolve_sso_user(state: &AppState, email: &str, email_verified: bool) -> ApiResult<User> {
+    if !email_verified {
+        return Err(forbidden("Google did not verify this email address"));
+    }
+    let email = email.trim().to_ascii_lowercase();
+    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = ?")
+        .bind(&email)
+        .fetch_optional(&state.storage.db)
+        .await?
+        .ok_or_else(|| forbidden("This Google account has not been invited to this server"))?;
+    if user.disabled {
+        return Err(forbidden("Your account has been disabled."));
+    }
+    Ok(user)
+}
+
+async fn google_login_callback(state: &AppState, code: &str, st: &str, bound: bool) -> Response {
+    let fail = |msg: String| {
+        Redirect::to(&format!("/login?error={}", urlencoding::encode(&msg))).into_response()
+    };
+    if check_token(state, "login", st).is_none() || !bound {
+        return fail(
+            "the sign-in link expired or was opened in another browser, try again".into(),
+        );
+    }
+    let result: anyhow::Result<String> = async {
+        state.storage.drive.set_creds(state.oauth_creds().await).await;
+        let identity = state
+            .storage
+            .drive
+            .exchange_code_login(code, &state.cfg.oauth_redirect_uri())
+            .await?;
+        let user = resolve_sso_user(state, &identity.email, identity.email_verified)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.1))?;
+        Ok(issue_session(state, &user))
+    }
+    .await;
+    match result {
+        Ok(token) => Redirect::to(&format!(
+            "/auth/callback#token={}",
+            urlencoding::encode(&token)
+        ))
+        .into_response(),
+        Err(e) => {
+            tracing::error!("google login failed: {e:#}");
+            fail(format!("{e:#}"))
+        }
+    }
+}
+
+
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
@@ -565,8 +676,18 @@ async fn oauth_callback(
 }
 
 async fn oauth_callback_inner(state: &AppState, headers: &HeaderMap, q: OAuthCallback) -> Response {
+    let purpose = q
+        .state
+        .as_deref()
+        .and_then(|st| verify_token(state, st))
+        .map(|(p, _)| p);
+    let fail_prefix = if purpose.as_deref() == Some("login") {
+        "/login?error="
+    } else {
+        "/accounts?error="
+    };
     let fail = |msg: String| {
-        Redirect::to(&format!("/accounts?error={}", urlencoding::encode(&msg))).into_response()
+        Redirect::to(&format!("{fail_prefix}{}", urlencoding::encode(&msg))).into_response()
     };
     if let Some(err) = q.error {
         return fail(err);
@@ -580,19 +701,22 @@ async fn oauth_callback_inner(state: &AppState, headers: &HeaderMap, q: OAuthCal
             crate::util::sha256_hex(st.as_bytes()).as_bytes(),
         )
     });
+    if purpose.as_deref() == Some("login") {
+        return google_login_callback(state, &code, &st, bound).await;
+    }
     let Some(user_id) = check_token(state, "oauth", &st).filter(|_| bound) else {
         return fail("the sign-in link expired or was opened in another browser, try again".into());
     };
     let result: anyhow::Result<String> = async {
-        let user_active: Option<(bool,)> =
-            sqlx::query_as("SELECT disabled FROM users WHERE id = ?")
+        let user_row: Option<(bool, String)> =
+            sqlx::query_as("SELECT disabled, role FROM users WHERE id = ?")
                 .bind(&user_id)
                 .fetch_optional(&state.storage.db)
                 .await?;
-        match user_active {
-            Some((false,)) => {}
+        let user_role = match user_row {
+            Some((false, role)) => role,
             _ => anyhow::bail!("user account is missing or disabled"),
-        }
+        };
 
         let drive = &state.storage.drive;
         let granted = drive
@@ -613,6 +737,9 @@ async fn oauth_callback_inner(state: &AppState, headers: &HeaderMap, q: OAuthCal
                 .await?;
             return Ok(granted.email);
         }
+        check_tenant_limit(state, &user_id, &user_role, "accounts")
+            .await
+            .map_err(|e| anyhow::anyhow!(e.1))?;
         let mut account = Account {
             id: uuid::Uuid::new_v4().simple().to_string(),
             user_id: user_id.clone(),
@@ -894,6 +1021,7 @@ async fn create_bucket(
     Extension(user): Extension<User>,
     Json(body): Json<BucketBody>,
 ) -> ApiResult<StatusCode> {
+    check_tenant_limit(&state, &user.id, &user.role, "buckets").await?;
     state
         .storage
         .create_bucket(&user.id, body.name.trim())
@@ -1112,6 +1240,163 @@ async fn download_object(
     Ok(resp)
 }
 
+fn preview_purpose(bucket: &str, key: &str) -> String {
+    format!(
+        "pv-{}",
+        &crate::util::sha256_hex(format!("{bucket}/{key}").as_bytes())[..32]
+    )
+}
+
+/// The content type to serve for an inline preview, or `None` when a browser
+/// cannot render the file. The key's extension wins over the stored type
+/// (uploads often carry a generic one); only types browsers render without
+/// executing page script are ever returned, so `text/html` is never served.
+fn preview_content_type(key: &str, stored: &str) -> Option<String> {
+    if let Some(t) = extension_content_type(key) {
+        return Some(t.to_string());
+    }
+    let base = stored
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/svg+xml"
+        | "image/avif" | "image/bmp" | "image/x-icon" | "video/mp4" | "video/webm"
+        | "video/quicktime" | "audio/mpeg" | "audio/ogg" | "audio/wav" | "audio/mp4"
+        | "audio/flac" | "application/pdf" | "text/plain" => Some(base),
+        _ => None,
+    }
+}
+
+fn extension_content_type(key: &str) -> Option<&'static str> {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain; charset=utf-8",
+        _ => return None,
+    })
+}
+
+async fn preview_link(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path(bucket): Path<String>,
+    Json(q): Json<KeyQuery>,
+) -> ApiResult<Json<Value>> {
+    state.storage.require_bucket(&user.id, &bucket).await?;
+    let meta = state.storage.head_object(&bucket, &q.key).await?;
+    if preview_content_type(&q.key, &meta.content_type).is_none() {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "This file type cannot be previewed".into(),
+        ));
+    }
+    // A viewing session re-requests ranges while it stays open (video
+    // seeks), so preview tokens live longer than download-link tokens.
+    let token = issue_token(&state, &preview_purpose(&bucket, &q.key), &user.id, 3600);
+    let url = format!(
+        "/api/buckets/{}/preview?key={}&token={}",
+        urlencoding::encode(&bucket),
+        urlencoding::encode(&q.key),
+        urlencoding::encode(&token)
+    );
+    Ok(Json(json!({ "url": url })))
+}
+
+async fn preview_object(
+    State(state): State<AppState>,
+    Path(bucket): Path<String>,
+    Query(q): Query<DownloadQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let Some(user_id) = check_token(&state, &preview_purpose(&bucket, &q.key), &q.token) else {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "preview link expired".into(),
+        ));
+    };
+    state.storage.require_bucket(&user_id, &bucket).await?;
+    let meta = state.storage.head_object(&bucket, &q.key).await?;
+    let Some(content_type) = preview_content_type(&q.key, &meta.content_type) else {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "This file type cannot be previewed".into(),
+        ));
+    };
+    let size = meta.size as u64;
+    // Range parsing matches the S3 GET path, and the body streams through
+    // storage::open, so previews are bandwidth-counted and capped exactly
+    // like downloads.
+    let range = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        Some(r) if size > 0 => crate::s3::parse_range(r, size)?,
+        _ => None,
+    };
+    let (status, start, end) = match range {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+        None => (StatusCode::OK, 0, size.saturating_sub(1)),
+    };
+    let len = if size == 0 { 0 } else { end - start + 1 };
+    let stream = if len == 0 {
+        Box::pin(futures::stream::empty()) as crate::drive::ByteStream
+    } else {
+        state.storage.open(&meta, start, end).await?
+    };
+    let filename = q.key.rsplit('/').next().unwrap_or(&q.key);
+    let disposition = format!(
+        "inline; filename*=UTF-8''{}",
+        urlencoding::encode(filename)
+    );
+    let mut resp = (status, Body::from_stream(stream)).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    if let Ok(v) = HeaderValue::from_str(&content_type) {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&disposition) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if status == StatusCode::PARTIAL_CONTENT {
+        h.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")).unwrap(),
+        );
+    }
+    // The console frames its own previews (the PDF viewer); other sites may
+    // not frame them at all.
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    if content_type.starts_with("image/svg") || content_type.starts_with("text/plain") {
+        // Script-capable inline types get the same sandbox downloads get.
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'"),
+        );
+    }
+    Ok(resp)
+}
+
 async fn list_keys(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -1141,6 +1426,7 @@ async fn create_key(
     Extension(user): Extension<User>,
     Json(body): Json<KeyBody>,
 ) -> ApiResult<Json<Value>> {
+    check_tenant_limit(&state, &user.id, &user.role, "keys").await?;
     let access_key = random_access_key();
     let secret_key = random_token(40);
     let name = if body.name.trim().is_empty() {
@@ -1305,4 +1591,731 @@ async fn admin_update_user(
         .fetch_one(&state.storage.db)
         .await?;
     Ok(Json(json!(updated)))
+}
+
+async fn insert_user(
+    state: &AppState,
+    email: &str,
+    name: &str,
+    role: &str,
+    password_hash: &str,
+) -> ApiResult<User> {
+    let user = User {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        email: email.to_string(),
+        name: name.to_string(),
+        password_hash: password_hash.to_string(),
+        role: role.to_string(),
+        disabled: false,
+        created_at: now(),
+        session_epoch: 0,
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO users (id, email, name, password_hash, role, disabled, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT (email) DO NOTHING",
+    )
+    .bind(&user.id)
+    .bind(&user.email)
+    .bind(&user.name)
+    .bind(&user.password_hash)
+    .bind(&user.role)
+    .bind(user.created_at)
+    .execute(&state.storage.db)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "An account with this email already exists".into(),
+        ));
+    }
+    Ok(user)
+}
+
+#[derive(Deserialize)]
+struct AdminCreateUserBody {
+    email: String,
+    name: Option<String>,
+    role: Option<String>,
+    password: Option<String>,
+}
+
+async fn admin_create_user(
+    State(state): State<AppState>,
+    Json(body): Json<AdminCreateUserBody>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let email = body.email.trim().to_ascii_lowercase();
+    if !valid_email(&email) {
+        return Err(bad_request("Enter a valid email address"));
+    }
+    let role = body.role.as_deref().map(str::trim).unwrap_or("user");
+    if role != "user" && role != "admin" {
+        return Err(bad_request("Role must be 'admin' or 'user'"));
+    }
+    let name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| email.split('@').next().unwrap_or("User").to_string());
+    if name.len() > 80 {
+        return Err(bad_request("Name is too long"));
+    }
+    let password_hash = match body.password.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => {
+            if p.len() < 8 || p.len() > 128 {
+                return Err(bad_request(
+                    "Password must be between 8 and 128 characters",
+                ));
+            }
+            hash_password_async(p.to_string())
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        }
+        None => String::new(),
+    };
+    let user = insert_user(&state, &email, &name, role, &password_hash).await?;
+    Ok((StatusCode::CREATED, Json(json!(user))))
+}
+
+/// Per-tenant caps for non-admin users, stored as platform settings
+/// (`tenant_max_accounts` / `tenant_max_buckets` / `tenant_max_keys`).
+/// Absent or non-positive values mean "no limit".
+async fn tenant_limit(state: &AppState, key: &str) -> Option<i64> {
+    state
+        .setting(key)
+        .await
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+}
+
+async fn check_tenant_limit(
+    state: &AppState,
+    user_id: &str,
+    role: &str,
+    kind: &str,
+) -> ApiResult<()> {
+    if role == "admin" {
+        return Ok(());
+    }
+    let (key, sql) = match kind {
+        "accounts" => (
+            "tenant_max_accounts",
+            "SELECT COUNT(*) FROM accounts WHERE user_id = ?",
+        ),
+        "buckets" => (
+            "tenant_max_buckets",
+            "SELECT COUNT(*) FROM buckets WHERE user_id = ?",
+        ),
+        "keys" => (
+            "tenant_max_keys",
+            "SELECT COUNT(*) FROM access_keys WHERE user_id = ?",
+        ),
+        _ => return Ok(()),
+    };
+    let Some(max) = tenant_limit(state, key).await else {
+        return Ok(());
+    };
+    let (count,): (i64,) = sqlx::query_as(sql)
+        .bind(user_id)
+        .fetch_one(&state.storage.db)
+        .await?;
+    if count >= max {
+        return Err(forbidden(format!(
+            "You have reached the platform limit of {max} {kind}. Contact the administrator to raise it."
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct AdminLimitsBody {
+    max_accounts: Option<i64>,
+    max_buckets: Option<i64>,
+    max_keys: Option<i64>,
+    bandwidth_monthly_bytes: Option<i64>,
+}
+
+async fn admin_limits_json(state: &AppState) -> Value {
+    json!({
+        "max_accounts": tenant_limit(state, "tenant_max_accounts").await,
+        "max_buckets": tenant_limit(state, "tenant_max_buckets").await,
+        "max_keys": tenant_limit(state, "tenant_max_keys").await,
+        "bandwidth_monthly_bytes": tenant_limit(state, "tenant_bandwidth_monthly_bytes").await,
+    })
+}
+
+async fn admin_get_limits(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(admin_limits_json(&state).await))
+}
+
+async fn admin_put_limits(
+    State(state): State<AppState>,
+    Json(body): Json<AdminLimitsBody>,
+) -> ApiResult<Json<Value>> {
+    for (key, value) in [
+        ("tenant_max_accounts", body.max_accounts),
+        ("tenant_max_buckets", body.max_buckets),
+        ("tenant_max_keys", body.max_keys),
+        ("tenant_bandwidth_monthly_bytes", body.bandwidth_monthly_bytes),
+    ] {
+        let Some(v) = value else { continue };
+        if v > 0 {
+            sqlx::query(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(key)
+            .bind(v.to_string())
+            .execute(&state.storage.db)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM settings WHERE key = ?")
+                .bind(key)
+                .execute(&state.storage.db)
+                .await?;
+        }
+    }
+    Ok(Json(admin_limits_json(&state).await))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    async fn test_state() -> AppState {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .foreign_keys(true);
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let cfg = Config {
+            s3_listen: "127.0.0.1:0".into(),
+            admin_listen: "127.0.0.1:0".into(),
+            database_url: "sqlite::memory:".into(),
+            admin_email: "admin@example.com".into(),
+            admin_password: "admin-password".into(),
+            app_secret: "test-secret".into(),
+            public_url: "http://localhost:9001".into(),
+            region: "us-east-1".into(),
+            s3_domain: None,
+            frontend_dir: std::path::PathBuf::from("../frontend/build"),
+            google_client_id: None,
+            google_client_secret: None,
+            local_store_dir: None,
+            s3_public_url: "http://localhost:9000".into(),
+            root_access_key: None,
+            root_secret_key: None,
+            allow_registration: false,
+        };
+        let drive = std::sync::Arc::new(crate::drive::Drive::new(None, None));
+        AppState {
+            cfg: std::sync::Arc::new(cfg),
+            storage: std::sync::Arc::new(crate::storage::Storage::new(db, drive)),
+            limiter: std::sync::Arc::new(crate::limit::Limiter::default()),
+        }
+    }
+
+    async fn create_tenant(state: &AppState, email: &str) -> User {
+        insert_user(state, email, "Tenant", "user", "")
+            .await
+            .map_err(|e| e.0)
+            .expect("insert tenant")
+    }
+
+    #[test]
+    fn preview_type_comes_from_extension_first() {
+        assert_eq!(
+            preview_content_type("photos/IMG_1.JPG", "application/octet-stream").as_deref(),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            preview_content_type("clip.webm", "video/mp4").as_deref(),
+            Some("video/webm")
+        );
+        assert_eq!(
+            preview_content_type("song.m4a", "").as_deref(),
+            Some("audio/mp4")
+        );
+        assert_eq!(
+            preview_content_type("docs/report.pdf", "").as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            preview_content_type("notes.txt", "").as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
+    }
+
+    #[test]
+    fn preview_type_falls_back_to_stored_type() {
+        assert_eq!(
+            preview_content_type("noext", "image/png").as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            preview_content_type("noext", "video/mp4; codecs=avc1").as_deref(),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            preview_content_type("folder.name/file", "audio/mpeg").as_deref(),
+            Some("audio/mpeg")
+        );
+    }
+
+    #[test]
+    fn preview_type_rejects_unrenderable() {
+        assert_eq!(preview_content_type("a.zip", "application/zip"), None);
+        assert_eq!(preview_content_type("a.bin", "application/octet-stream"), None);
+        assert_eq!(preview_content_type("page.html", "text/html"), None);
+        assert_eq!(preview_content_type("noext", ""), None);
+    }
+
+    async fn test_state_with_store() -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "gdrive-s3-admin-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .foreign_keys(true);
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let cfg = Config {
+            s3_listen: "127.0.0.1:0".into(),
+            admin_listen: "127.0.0.1:0".into(),
+            database_url: "sqlite::memory:".into(),
+            admin_email: "admin@example.com".into(),
+            admin_password: "test-admin-password".into(),
+            app_secret: "test-app-secret".into(),
+            public_url: "http://localhost:9001".into(),
+            region: "us-east-1".into(),
+            s3_domain: None,
+            frontend_dir: std::path::PathBuf::from("../frontend/build"),
+            google_client_id: None,
+            google_client_secret: None,
+            local_store_dir: Some(dir.clone()),
+            s3_public_url: "http://localhost:9000".into(),
+            root_access_key: None,
+            root_secret_key: None,
+            allow_registration: false,
+        };
+        let drive = std::sync::Arc::new(crate::drive::Drive::new(None, Some(dir.clone())));
+        (
+            AppState {
+                cfg: std::sync::Arc::new(cfg),
+                storage: std::sync::Arc::new(crate::storage::Storage::new(db, drive)),
+                limiter: std::sync::Arc::new(crate::limit::Limiter::default()),
+            },
+            dir,
+        )
+    }
+
+    async fn seed_local_account(state: &AppState, user_id: &str) {
+        let ts = now();
+        let mut acc = Account {
+            id: format!("acc-{user_id}"),
+            user_id: user_id.into(),
+            kind: "local".into(),
+            email: format!("drive-{user_id}"),
+            refresh_token: String::new(),
+            folder_id: String::new(),
+            quota_total: Some(100 * 1024 * 1024),
+            quota_used: 0,
+            enabled: true,
+            last_error: None,
+            quota_checked_at: ts,
+            created_at: ts,
+        };
+        acc.folder_id = state
+            .storage
+            .drive
+            .create_root_folder(&acc)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO accounts (id, user_id, kind, email, folder_id, quota_total, quota_used, enabled, quota_checked_at, created_at)
+             VALUES (?, ?, 'local', ?, ?, ?, 0, 1, ?, ?)",
+        )
+        .bind(&acc.id)
+        .bind(&acc.user_id)
+        .bind(&acc.email)
+        .bind(&acc.folder_id)
+        .bind(acc.quota_total)
+        .bind(acc.quota_checked_at)
+        .bind(acc.created_at)
+        .execute(&state.storage.db)
+        .await
+        .unwrap();
+    }
+
+    fn byte_body(data: &'static [u8]) -> crate::drive::ByteStream {
+        Box::pin(futures::stream::once(async move {
+            Ok(bytes::Bytes::from_static(data))
+        }))
+    }
+
+    #[tokio::test]
+    async fn preview_serves_inline_ranges_and_counts_bandwidth() {
+        let (state, _dir) = test_state_with_store().await;
+        let tenant = create_tenant(&state, "viewer@example.com").await;
+        seed_local_account(&state, &tenant.id).await;
+        state.storage.create_bucket(&tenant.id, "media").await.unwrap();
+        // 8-byte PNG magic + 10 digits = 18 bytes, stored with a generic type.
+        let data: &'static [u8] = b"\x89PNG\r\n\x1a\n0123456789";
+        state
+            .storage
+            .put_object(
+                &tenant.id,
+                "media",
+                "pic.png",
+                data.len() as u64,
+                byte_body(data),
+                None,
+                NewObject {
+                    content_type: "application/octet-stream".into(),
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let token = issue_token(&state, &preview_purpose("media", "pic.png"), &tenant.id, 3600);
+        let query = || {
+            Query(DownloadQuery {
+                key: "pic.png".into(),
+                token: token.clone(),
+            })
+        };
+
+        // Full preview: 200, the extension-derived type, inline disposition.
+        let resp = preview_object(
+            State(state.clone()),
+            Path("media".to_string()),
+            query(),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("api error {}: {}", e.0, e.1));
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(resp.headers()[header::ACCEPT_RANGES], "bytes");
+        assert!(
+            resp.headers()[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .starts_with("inline"),
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], data);
+
+        // Range preview: 206 with the exact requested slice.
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(header::RANGE, HeaderValue::from_static("bytes=8-11"));
+        let resp = preview_object(
+            State(state.clone()),
+            Path("media".to_string()),
+            query(),
+            range_headers,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("api error {}: {}", e.0, e.1));
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes 8-11/18");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"0123");
+
+        // Unsatisfiable range: 416, like the S3 path.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::RANGE, HeaderValue::from_static("bytes=99-100"));
+        let err = preview_object(
+            State(state.clone()),
+            Path("media".to_string()),
+            query(),
+            bad_headers,
+        )
+        .await
+        .err()
+        .expect("range past the end must fail");
+        assert_eq!(err.0, StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // Downloads counted: full 18 + ranged 4 (the failed range counts 0).
+        let (up, down) = state
+            .storage
+            .bandwidth_usage(&tenant.id, &crate::storage::current_month())
+            .await;
+        assert_eq!(up, 18);
+        assert_eq!(down, 22);
+    }
+
+    #[tokio::test]
+    async fn preview_link_and_cap_enforcement() {
+        let (state, _dir) = test_state_with_store().await;
+        let tenant = create_tenant(&state, "capped@example.com").await;
+        seed_local_account(&state, &tenant.id).await;
+        state.storage.create_bucket(&tenant.id, "media").await.unwrap();
+        for (key, data) in [("note.txt", &b"hello"[..]), ("a.zip", &b"PK\x03\x04"[..])] {
+            state
+                .storage
+                .put_object(
+                    &tenant.id,
+                    "media",
+                    key,
+                    data.len() as u64,
+                    byte_body(data),
+                    None,
+                    NewObject {
+                        content_type: "application/octet-stream".into(),
+                        metadata: BTreeMap::new(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // A preview link is issued for a renderable type...
+        let ok = preview_link(
+            State(state.clone()),
+            Extension(tenant.clone()),
+            Path("media".to_string()),
+            Json(KeyQuery { key: "note.txt".into() }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("api error {}: {}", e.0, e.1));
+        assert!(ok.0["url"].as_str().unwrap().contains("/preview?"));
+
+        // ...and refused for one a browser cannot render.
+        let err = preview_link(
+            State(state.clone()),
+            Extension(tenant.clone()),
+            Path("media".to_string()),
+            Json(KeyQuery { key: "a.zip".into() }),
+        )
+        .await
+        .err()
+        .expect("zip must not be previewable");
+        assert_eq!(err.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // 9 bytes up so far; a 9-byte cap puts the tenant at the limit, and
+        // the preview route refuses like any other transfer.
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(crate::storage::BANDWIDTH_CAP_KEY)
+        .bind("9")
+        .execute(&state.storage.db)
+        .await
+        .unwrap();
+        let token = issue_token(&state, &preview_purpose("media", "note.txt"), &tenant.id, 3600);
+        let err = preview_object(
+            State(state.clone()),
+            Path("media".to_string()),
+            Query(DownloadQuery {
+                key: "note.txt".into(),
+                token,
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .err()
+        .expect("preview over the cap must fail");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert!(err.1.contains("test phase"), "message: {}", err.1);
+    }
+
+    #[tokio::test]
+    async fn sso_invited_user_resolves_and_session_works() {
+        let state = test_state().await;
+        let tenant = create_tenant(&state, "tenant@example.com").await;
+        let resolved = resolve_sso_user(&state, "  Tenant@Example.COM ", true)
+            .await
+            .map_err(|e| e.0)
+            .expect("invited user resolves");
+        assert_eq!(resolved.id, tenant.id);
+        let token = issue_session(&state, &resolved);
+        let (purpose, user_id) = verify_token(&state, &token).expect("session token verifies");
+        assert!(purpose.starts_with("session"), "purpose: {purpose}");
+        assert_eq!(user_id, tenant.id);
+    }
+
+    #[tokio::test]
+    async fn sso_uninvited_email_rejected() {
+        let state = test_state().await;
+        let err = resolve_sso_user(&state, "stranger@example.com", true)
+            .await
+            .err()
+            .expect("uninvited email must be rejected");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn sso_disabled_user_rejected() {
+        let state = test_state().await;
+        let tenant = create_tenant(&state, "tenant@example.com").await;
+        sqlx::query("UPDATE users SET disabled = 1 WHERE id = ?")
+            .bind(&tenant.id)
+            .execute(&state.storage.db)
+            .await
+            .unwrap();
+        let err = resolve_sso_user(&state, "tenant@example.com", true)
+            .await
+            .err()
+            .expect("disabled user must be rejected");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn sso_unverified_email_rejected() {
+        let state = test_state().await;
+        create_tenant(&state, "tenant@example.com").await;
+        let err = resolve_sso_user(&state, "tenant@example.com", false)
+            .await
+            .err()
+            .expect("unverified email must be rejected");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn login_state_token_is_not_a_session() {
+        let state = test_state().await;
+        let token = issue_token(&state, "login", "anon", 900);
+        assert_eq!(
+            check_token(&state, "login", &token).as_deref(),
+            Some("anon")
+        );
+        assert!(check_token(&state, "oauth", &token).is_none());
+        let (purpose, _) = verify_token(&state, &token).expect("token verifies");
+        assert_eq!(purpose, "login");
+        assert!(!purpose.starts_with("session"));
+    }
+
+    #[tokio::test]
+    async fn oauth_connect_token_still_works() {
+        // Regression: the Drive connect flow's state tokens are untouched.
+        let state = test_state().await;
+        let tenant = create_tenant(&state, "tenant@example.com").await;
+        let token = issue_token(&state, "oauth", &tenant.id, 900);
+        assert_eq!(
+            check_token(&state, "oauth", &token).as_deref(),
+            Some(tenant.id.as_str())
+        );
+        assert!(check_token(&state, "login", &token).is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_create_user_sso_only_and_duplicate_conflict() {
+        let state = test_state().await;
+        let body = AdminCreateUserBody {
+            email: "New@Example.com".into(),
+            name: Some("New User".into()),
+            role: None,
+            password: None,
+        };
+        let (status, Json(value)) = admin_create_user(State(state.clone()), Json(body))
+            .await
+            .map_err(|e| e.0)
+            .expect("create user succeeds");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["email"], "new@example.com");
+        assert_eq!(value["role"], "user");
+        // SSO-only accounts have an empty (unmatchable) password hash.
+        let (hash,): (String,) =
+            sqlx::query_as("SELECT password_hash FROM users WHERE email = 'new@example.com'")
+                .fetch_one(&state.storage.db)
+                .await
+                .unwrap();
+        assert!(hash.is_empty());
+        // And the new account can sign in via SSO.
+        resolve_sso_user(&state, "new@example.com", true)
+            .await
+            .map_err(|e| e.0)
+            .expect("created user resolves via SSO");
+        // Duplicate email conflicts.
+        let dup = AdminCreateUserBody {
+            email: "new@example.com".into(),
+            name: None,
+            role: None,
+            password: None,
+        };
+        let err = admin_create_user(State(state.clone()), Json(dup))
+            .await
+            .err()
+            .expect("duplicate must conflict");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn admin_create_user_with_password_can_password_login() {
+        let state = test_state().await;
+        let body = AdminCreateUserBody {
+            email: "pw@example.com".into(),
+            name: None,
+            role: None,
+            password: Some("correct horse battery".into()),
+        };
+        admin_create_user(State(state.clone()), Json(body))
+            .await
+            .map_err(|e| e.0)
+            .expect("create user succeeds");
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = 'pw@example.com'")
+            .fetch_one(&state.storage.db)
+            .await
+            .unwrap();
+        assert!(crate::util::verify_password("correct horse battery", &user.password_hash));
+        assert!(!crate::util::verify_password("wrong password", &user.password_hash));
+    }
+
+    #[tokio::test]
+    async fn tenant_caps_enforced_for_users_not_admins() {
+        let state = test_state().await;
+        let tenant = create_tenant(&state, "tenant@example.com").await;
+        // No setting -> no limit.
+        check_tenant_limit(&state, &tenant.id, "user", "buckets")
+            .await
+            .map_err(|e| e.0)
+            .expect("no limit configured");
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('tenant_max_buckets', '1')
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .execute(&state.storage.db)
+        .await
+        .unwrap();
+        check_tenant_limit(&state, &tenant.id, "user", "buckets")
+            .await
+            .map_err(|e| e.0)
+            .expect("under the cap");
+        sqlx::query("INSERT INTO buckets (name, user_id, created_at) VALUES ('b1', ?, ?)")
+            .bind(&tenant.id)
+            .bind(now())
+            .execute(&state.storage.db)
+            .await
+            .unwrap();
+        let err = check_tenant_limit(&state, &tenant.id, "user", "buckets")
+            .await
+            .err()
+            .expect("at the cap must be rejected");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        // Admins are exempt.
+        check_tenant_limit(&state, &tenant.id, "admin", "buckets")
+            .await
+            .map_err(|e| e.0)
+            .expect("admins exempt");
+    }
 }

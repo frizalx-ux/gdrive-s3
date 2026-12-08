@@ -70,7 +70,7 @@ impl Config {
             root_access_key: var("S3_ACCESS_KEY"),
             root_secret_key: var("S3_SECRET_KEY"),
             allow_registration: var("ALLOW_REGISTRATION")
-                .is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off")),
+                .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")),
         })
     }
 

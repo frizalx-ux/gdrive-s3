@@ -8,6 +8,7 @@
 	import { Toaster } from '#lib/components/ui/sonner/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Alert, AlertTitle, AlertDescription } from '#lib/components/ui/alert/index.js';
 	import { getToken } from '#lib/api.js';
 	import { auth } from '#lib/auth.svelte.js';
 	import LayoutGridIcon from '@lucide/svelte/icons/layout-grid';
@@ -19,6 +20,7 @@
 	import SunIcon from '@lucide/svelte/icons/sun';
 	import MoonIcon from '@lucide/svelte/icons/moon';
 	import LogOutIcon from '@lucide/svelte/icons/log-out';
+	import InfoIcon from '@lucide/svelte/icons/info';
 	import { cn } from '#lib/utils.js';
 
 	let { children }: LayoutProps = $props();
@@ -37,7 +39,7 @@
 			: baseNav
 	);
 
-	const isPublic = $derived(page.url.pathname === '/login' || page.url.pathname === '/privacy');
+	const isPublic = $derived(page.url.pathname === '/login' || page.url.pathname === '/privacy' || page.url.pathname === '/auth/callback');
 	const authed = $derived(isPublic || !!getToken());
 
 	$effect(() => {
@@ -146,6 +148,15 @@
 		</header>
 
 		<main id="main-content" class="mx-auto max-w-6xl px-4 pt-5 pb-24 sm:px-6 sm:pt-7 md:pt-8 md:pb-12">
+			<Alert class="mb-5 border-amber-500/50 bg-amber-50 text-amber-900 dark:bg-amber-500/10 dark:text-amber-100">
+				<InfoIcon aria-hidden="true" />
+				<AlertTitle>Test phase</AlertTitle>
+				<AlertDescription class="text-amber-800 dark:text-amber-200/90">
+					This app is still in test phase. Each account is limited to 3 connected Google Drive
+					accounts and 1 TB of data transfer per month. Limits may change as testing progresses.
+				</AlertDescription>
+			</Alert>
+
 			{@render children()}
 
 			<footer class="text-muted-foreground mt-12 flex flex-wrap items-center gap-x-3 gap-y-1 border-t pt-4 text-xs">

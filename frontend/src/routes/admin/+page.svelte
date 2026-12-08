@@ -20,6 +20,15 @@
 	let error = $state('');
 	let query = $state('');
 	let pendingToggle = $state<AdminUser | null>(null);
+	let newEmail = $state('');
+	let newName = $state('');
+	let newRole = $state<'user' | 'admin'>('user');
+	let newPassword = $state('');
+	let creating = $state(false);
+	let limAccounts = $state('');
+	let limBuckets = $state('');
+	let limKeys = $state('');
+	let limBandwidthGb = $state('');
 	let updating = $state(false);
 
 	async function load() {
@@ -36,6 +45,19 @@
 				api.get<AdminStats>('/admin/stats'),
 				api.get<AdminUser[]>('/admin/users')
 			]);
+			const lim = await api.get<{
+				max_accounts: number | null;
+				max_buckets: number | null;
+				max_keys: number | null;
+				bandwidth_monthly_bytes: number | null;
+			}>('/admin/limits');
+			limAccounts = lim.max_accounts?.toString() ?? '';
+			limBuckets = lim.max_buckets?.toString() ?? '';
+			limKeys = lim.max_keys?.toString() ?? '';
+			limBandwidthGb =
+				lim.bandwidth_monthly_bytes != null
+					? Math.round(lim.bandwidth_monthly_bytes / 1073741824).toString()
+					: '';
 		} catch (e) {
 			error = (e as Error).message;
 		} finally {
@@ -66,6 +88,62 @@
 		} finally {
 			updating = false;
 			pendingToggle = null;
+		}
+	}
+
+	async function createUser(e: SubmitEvent) {
+		e.preventDefault();
+		creating = true;
+		try {
+			await api.post('/admin/users', {
+				email: newEmail.trim(),
+				name: newName.trim() || undefined,
+				role: newRole,
+				password: newPassword || undefined
+			});
+			toast.success(`User ${newEmail.trim()} added`);
+			newEmail = '';
+			newName = '';
+			newRole = 'user';
+			newPassword = '';
+			users = await api.get<AdminUser[]>('/admin/users');
+			stats = await api.get<AdminStats>('/admin/stats');
+		} catch (err) {
+			toast.error((err as Error).message);
+		} finally {
+			creating = false;
+		}
+	}
+
+	async function saveLimits(e: SubmitEvent) {
+		e.preventDefault();
+		const num = (s: string) => {
+			const n = parseInt(s, 10);
+			return Number.isFinite(n) && n > 0 ? n : null;
+		};
+		const bwGb = num(limBandwidthGb);
+		try {
+			const lim = await api.put<{
+				max_accounts: number | null;
+				max_buckets: number | null;
+				max_keys: number | null;
+				bandwidth_monthly_bytes: number | null;
+			}>('/admin/limits', {
+				max_accounts: num(limAccounts),
+				max_buckets: num(limBuckets),
+				max_keys: num(limKeys),
+				bandwidth_monthly_bytes: bwGb === null ? null : bwGb * 1073741824
+			});
+			limAccounts = lim.max_accounts?.toString() ?? '';
+			limBuckets = lim.max_buckets?.toString() ?? '';
+			limKeys = lim.max_keys?.toString() ?? '';
+			limBandwidthGb =
+				lim.bandwidth_monthly_bytes != null
+					? Math.round(lim.bandwidth_monthly_bytes / 1073741824).toString()
+					: '';
+			toast.success('Tenant limits saved');
+		} catch (err) {
+			toast.error((err as Error).message);
 		}
 	}
 </script>
@@ -134,6 +212,45 @@
 				<Input id="user-filter" bind:value={query} placeholder="Filter by email or name..." class="pl-9" />
 			</div>
 		</div>
+
+		<form class="bg-card space-y-3 rounded-lg border p-4" onsubmit={createUser}>
+			<h3 class="text-sm font-semibold">Add user</h3>
+			<div class="grid gap-3 sm:grid-cols-2">
+				<div class="space-y-1.5">
+					<Label for="new-email">Email</Label>
+					<Input id="new-email" type="email" required placeholder="tenant@example.com" bind:value={newEmail} />
+				</div>
+				<div class="space-y-1.5">
+					<Label for="new-name">Name (optional)</Label>
+					<Input id="new-name" type="text" bind:value={newName} />
+				</div>
+				<div class="space-y-1.5">
+					<Label for="new-role">Role</Label>
+					<select
+						id="new-role"
+						bind:value={newRole}
+						class="border-input bg-background focus-visible:ring-ring h-9 w-full rounded-md border px-3 text-sm focus-visible:ring-2 focus-visible:outline-none"
+					>
+						<option value="user">user</option>
+						<option value="admin">admin</option>
+					</select>
+				</div>
+				<div class="space-y-1.5">
+					<Label for="new-password">Password (optional)</Label>
+					<Input
+						id="new-password"
+						type="password"
+						placeholder="Leave blank for Google sign-in only"
+						bind:value={newPassword}
+					/>
+				</div>
+			</div>
+			<p class="text-muted-foreground text-xs">
+				Users without a password can only sign in with Google. Accounts are invite-only; there is no public
+				registration.
+			</p>
+			<Button type="submit" size="sm" disabled={creating}>{creating ? 'Adding…' : 'Add user'}</Button>
+		</form>
 
 		{#if filtered.length === 0}
 			<div class="bg-card rounded-lg border border-dashed p-8 text-center">
@@ -243,6 +360,34 @@
 				{/each}
 			</ul>
 		{/if}
+	</section>
+
+	<section class="mt-6 space-y-4" aria-labelledby="limits-heading">
+		<h2 id="limits-heading" class="text-base font-semibold">Tenant limits</h2>
+		<form class="bg-card space-y-3 rounded-lg border p-4" onsubmit={saveLimits}>
+			<div class="grid gap-3 sm:grid-cols-3">
+				<div class="space-y-1.5">
+					<Label for="lim-accounts">Drive accounts per user</Label>
+					<Input id="lim-accounts" type="number" min="1" placeholder="No limit" bind:value={limAccounts} />
+				</div>
+				<div class="space-y-1.5">
+					<Label for="lim-buckets">Buckets per user</Label>
+					<Input id="lim-buckets" type="number" min="1" placeholder="No limit" bind:value={limBuckets} />
+				</div>
+				<div class="space-y-1.5">
+					<Label for="lim-keys">S3 keys per user</Label>
+					<Input id="lim-keys" type="number" min="1" placeholder="No limit" bind:value={limKeys} />
+				</div>
+			</div>
+			<div class="grid gap-3 sm:grid-cols-3">
+				<div class="space-y-1.5">
+					<Label for="lim-bandwidth">Monthly transfer limit per user (GB)</Label>
+					<Input id="lim-bandwidth" type="number" min="1" placeholder="No limit" bind:value={limBandwidthGb} />
+				</div>
+			</div>
+			<p class="text-muted-foreground text-xs">Limits apply to non-admin users only. Leave a field blank for no limit.</p>
+			<Button type="submit" size="sm">Save limits</Button>
+		</form>
 	</section>
 {/if}
 

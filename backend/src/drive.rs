@@ -77,6 +77,13 @@ pub struct GrantedAccount {
     pub refresh_token: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct LoginIdentity {
+    pub email: String,
+    pub email_verified: bool,
+}
+
+
 pub struct Drive {
     http: reqwest::Client,
     creds: RwLock<Option<OAuthCreds>>,
@@ -226,6 +233,45 @@ impl Drive {
         Ok(GrantedAccount {
             email: info.email,
             refresh_token,
+        })
+    }
+
+    pub async fn exchange_code_login(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+    ) -> anyhow::Result<LoginIdentity> {
+        let creds = self.creds().await?;
+        let resp = self
+            .http
+            .post(TOKEN_URL)
+            .form(&[
+                ("client_id", creds.client_id.as_str()),
+                ("client_secret", creds.client_secret.as_str()),
+                ("code", code),
+                ("redirect_uri", redirect_uri),
+                ("grant_type", "authorization_code"),
+            ])
+            .send()
+            .await?;
+        let token: TokenResponse = check(resp).await?.json().await?;
+
+        #[derive(Deserialize)]
+        struct UserInfo {
+            email: String,
+            #[serde(default)]
+            email_verified: bool,
+        }
+        let resp = self
+            .http
+            .get(USERINFO_URL)
+            .bearer_auth(&token.access_token)
+            .send()
+            .await?;
+        let info: UserInfo = check(resp).await?.json().await?;
+        Ok(LoginIdentity {
+            email: info.email,
+            email_verified: info.email_verified,
         })
     }
 

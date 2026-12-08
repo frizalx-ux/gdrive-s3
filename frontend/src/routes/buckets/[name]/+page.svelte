@@ -18,6 +18,7 @@
 	import UploadIcon from '@lucide/svelte/icons/upload';
 	import FolderPlusIcon from '@lucide/svelte/icons/folder-plus';
 	import DownloadIcon from '@lucide/svelte/icons/download';
+	import EyeIcon from '@lucide/svelte/icons/eye';
 	import InfoIcon from '@lucide/svelte/icons/info';
 	import Trash2Icon from '@lucide/svelte/icons/trash-2';
 	import SearchIcon from '@lucide/svelte/icons/search';
@@ -176,6 +177,69 @@
 		} finally {
 			creatingFolder = false;
 		}
+	}
+
+
+	type PreviewKind = 'image' | 'video' | 'audio' | 'pdf';
+
+	function previewKind(o: ObjectItem): PreviewKind | null {
+		const filename = o.key.split('/').pop() ?? o.key;
+		const dot = filename.lastIndexOf('.');
+		const ext = dot >= 0 ? filename.slice(dot + 1).toLowerCase() : '';
+		const byExt: Record<string, PreviewKind> = {
+			jpg: 'image',
+			jpeg: 'image',
+			png: 'image',
+			gif: 'image',
+			webp: 'image',
+			svg: 'image',
+			avif: 'image',
+			bmp: 'image',
+			ico: 'image',
+			mp4: 'video',
+			webm: 'video',
+			mov: 'video',
+			mp3: 'audio',
+			ogg: 'audio',
+			opus: 'audio',
+			wav: 'audio',
+			m4a: 'audio',
+			flac: 'audio',
+			pdf: 'pdf'
+		};
+		if (byExt[ext]) return byExt[ext];
+		const ct = (o.content_type ?? '').split(';')[0].trim().toLowerCase();
+		if (ct.startsWith('image/')) return 'image';
+		if (ct.startsWith('video/')) return 'video';
+		if (ct.startsWith('audio/')) return 'audio';
+		if (ct === 'application/pdf') return 'pdf';
+		return null;
+	}
+
+	let viewerItem = $state<ObjectItem | null>(null);
+	let viewerUrl = $state('');
+	let viewerKind = $state<PreviewKind | null>(null);
+
+	async function view(o: ObjectItem) {
+		const kind = previewKind(o);
+		if (!kind) return;
+		try {
+			const { url } = await api.post<{ url: string }>(
+				`/buckets/${encodeURIComponent(bucket)}/preview-link`,
+				{ key: o.key }
+			);
+			viewerKind = kind;
+			viewerUrl = url;
+			viewerItem = o;
+		} catch (e) {
+			toast.error((e as Error).message);
+		}
+	}
+
+	function closeViewer() {
+		viewerItem = null;
+		viewerUrl = '';
+		viewerKind = null;
 	}
 
 	async function download(o: ObjectItem) {
@@ -430,7 +494,7 @@
 									<button
 										type="button"
 										class="focus-visible:ring-ring inline-flex max-w-full items-center gap-2 rounded-xs text-left font-mono hover:underline underline-offset-4 focus-visible:ring-2 focus-visible:outline-none"
-										onclick={() => (detailItem = o)}
+										onclick={() => (previewKind(o) ? view(o) : (detailItem = o))}
 									>
 										<FileIcon class="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
 										<span class="truncate" title={o.key}>{name(o.key)}</span>
@@ -443,7 +507,13 @@
 								<Table.Cell class="text-muted-foreground whitespace-nowrap">{date(o.last_modified)}</Table.Cell>
 								<Table.Cell class="text-right">
 									<div class="inline-flex items-center justify-end gap-1">
-										<Button variant="ghost" size="sm" onclick={() => download(o)}>Download</Button>
+										{#if previewKind(o)}
+										<Button variant="ghost" size="sm" onclick={() => view(o)}>
+											<EyeIcon class="size-4" aria-hidden="true" />
+											View
+										</Button>
+									{/if}
+									<Button variant="ghost" size="sm" onclick={() => download(o)}>Download</Button>
 										<Button
 											variant="ghost"
 											size="icon-sm"
@@ -493,7 +563,7 @@
 						<button
 							type="button"
 							class="focus-visible:ring-ring flex w-full items-start gap-2.5 rounded-xs text-left focus-visible:ring-2 focus-visible:outline-none"
-							onclick={() => (detailItem = o)}
+							onclick={() => (previewKind(o) ? view(o) : (detailItem = o))}
 						>
 							<FileIcon class="text-muted-foreground mt-0.5 size-4 shrink-0" aria-hidden="true" />
 							<div class="min-w-0 flex-1">
@@ -504,7 +574,13 @@
 							</div>
 						</button>
 						<div class="mt-3 flex items-center gap-2 border-t pt-2.5">
-							<Button variant="outline" size="sm" class="flex-1" onclick={() => download(o)}>
+							{#if previewKind(o)}
+							<Button variant="outline" size="sm" class="flex-1" onclick={() => view(o)}>
+								<EyeIcon class="size-3.5" aria-hidden="true" />
+								View
+							</Button>
+						{/if}
+						<Button variant="outline" size="sm" class="flex-1" onclick={() => download(o)}>
 								<DownloadIcon class="size-3.5" aria-hidden="true" />
 								Download
 							</Button>
@@ -612,6 +688,37 @@
 				>
 					Delete
 				</Button>
+				<Button variant="brand" onclick={() => download(item)}>
+					<DownloadIcon class="size-4" aria-hidden="true" />
+					Download
+				</Button>
+			</Dialog.Footer>
+		{/if}
+	</Dialog.Content>
+</Dialog.Root>
+
+<!-- Media preview dialog -->
+<Dialog.Root open={viewerItem !== null} onOpenChange={(o) => !o && closeViewer()}>
+	<Dialog.Content class="sm:max-w-3xl">
+		{#if viewerItem && viewerUrl && viewerKind}
+			{@const item = viewerItem}
+			<Dialog.Header>
+				<Dialog.Title class="pr-8 font-mono text-base break-all">{name(item.key)}</Dialog.Title>
+				<Dialog.Description>{bytes(item.size)} · {item.content_type}</Dialog.Description>
+			</Dialog.Header>
+			<div class="flex items-center justify-center">
+				{#if viewerKind === 'image'}
+					<img src={viewerUrl} alt={name(item.key)} class="max-h-[70vh] max-w-full rounded-md object-contain" />
+				{:else if viewerKind === 'video'}
+					<!-- svelte-ignore a11y_media_has_caption -->
+					<video src={viewerUrl} controls class="max-h-[70vh] w-full rounded-md bg-black"></video>
+				{:else if viewerKind === 'audio'}
+					<audio src={viewerUrl} controls class="w-full"></audio>
+				{:else if viewerKind === 'pdf'}
+					<iframe src={viewerUrl} title={name(item.key)} class="h-[70vh] w-full rounded-md border"></iframe>
+				{/if}
+			</div>
+			<Dialog.Footer class="gap-2">
 				<Button variant="brand" onclick={() => download(item)}>
 					<DownloadIcon class="size-4" aria-hidden="true" />
 					Download
