@@ -1889,6 +1889,7 @@ mod tests {
             root_access_key: None,
             root_secret_key: None,
             allow_registration: false,
+            public_buckets: Vec::new(),
         };
         let drive = std::sync::Arc::new(crate::drive::Drive::new(None, None));
         AppState {
@@ -1986,6 +1987,7 @@ mod tests {
             root_access_key: None,
             root_secret_key: None,
             allow_registration: false,
+            public_buckets: Vec::new(),
         };
         let drive = std::sync::Arc::new(crate::drive::Drive::new(None, Some(dir.clone())));
         (
