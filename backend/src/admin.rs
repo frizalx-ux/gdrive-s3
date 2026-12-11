@@ -185,7 +185,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/admin/stats", get(admin_stats))
         .route("/admin/users", get(admin_list_users).post(admin_create_user))
         .route("/admin/limits", get(admin_get_limits).put(admin_put_limits))
-        .route("/admin/users/{id}", patch(admin_update_user))
+        .route("/admin/users/{id}", patch(admin_update_user).delete(admin_delete_user))
         .route_layer(axum::middleware::from_fn(require_admin));
 
     let protected = Router::new()
@@ -1593,6 +1593,82 @@ async fn admin_update_user(
     Ok(Json(json!(updated)))
 }
 
+/// Remove a tenant account entirely. Safe by design: removal is refused
+/// while the tenant still owns stored objects (or chunk data / pending
+/// chunk GC on their Drive accounts), so Drive chunk files are never
+/// silently orphaned or deleted. Disable the user and delete their
+/// buckets/objects first, then remove. With no stored data, the user's
+/// access keys, empty buckets, Drive account links, multipart uploads,
+/// bandwidth rows and the user row are deleted in one transaction.
+async fn admin_delete_user(
+    State(state): State<AppState>,
+    Extension(admin_user): Extension<User>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    if id == admin_user.id {
+        return Err(bad_request("You cannot remove your own account"));
+    }
+    if id == "admin" {
+        return Err(bad_request("The root platform admin cannot be removed"));
+    }
+    let target = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.storage.db)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "user not found".into()))?;
+
+    let (objects, buckets): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COUNT(*) FROM objects o JOIN buckets b ON b.name = o.bucket WHERE b.user_id = ?),
+            (SELECT COUNT(*) FROM buckets WHERE user_id = ?)",
+    )
+    .bind(&id)
+    .bind(&id)
+    .fetch_one(&state.storage.db)
+    .await?;
+    if objects > 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "{} still owns {objects} stored object(s) in {buckets} bucket(s).                  Disable the user and delete their buckets/objects first;                  removing a user never deletes Drive files.",
+                target.email
+            ),
+        ));
+    }
+    let (chunks, pending_gc): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COUNT(*) FROM chunks c JOIN accounts a ON a.id = c.account_id WHERE a.user_id = ?),
+            (SELECT COUNT(*) FROM chunk_gc g JOIN accounts a ON a.id = g.account_id WHERE a.user_id = ?)",
+    )
+    .bind(&id)
+    .bind(&id)
+    .fetch_one(&state.storage.db)
+    .await?;
+    if chunks > 0 || pending_gc > 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "{} still has Drive chunk data or pending chunk cleanup.                  Disable the user, delete their objects, and wait for cleanup to finish before removing.",
+                target.email
+            ),
+        ));
+    }
+
+    let mut tx = state.storage.db.begin().await?;
+    for sql in [
+        "DELETE FROM multipart_uploads WHERE user_id = ?",
+        "DELETE FROM access_keys WHERE user_id = ?",
+        "DELETE FROM buckets WHERE user_id = ?",
+        "DELETE FROM accounts WHERE user_id = ?",
+        "DELETE FROM bandwidth_usage WHERE user_id = ?",
+        "DELETE FROM users WHERE id = ?",
+    ] {
+        sqlx::query(sql).bind(&id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn insert_user(
     state: &AppState,
     email: &str,
@@ -2317,5 +2393,90 @@ mod tests {
             .await
             .map_err(|e| e.0)
             .expect("admins exempt");
+    }
+
+    fn admin_actor() -> User {
+        User {
+            id: "admin".into(),
+            email: "admin@gdrive-s3.local".into(),
+            name: "Platform Admin".into(),
+            password_hash: String::new(),
+            role: "admin".into(),
+            disabled: false,
+            created_at: 0,
+            session_epoch: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_remove_empty_tenant_deletes_user_and_links() {
+        let state = test_state().await;
+        let tenant = create_tenant(&state, "gone@example.com").await;
+        sqlx::query("INSERT INTO buckets (name, created_at, user_id) VALUES ('empty-b', 0, ?)")
+            .bind(&tenant.id).execute(&state.storage.db).await.unwrap();
+        sqlx::query("INSERT INTO access_keys (access_key, secret_key, name, created_at, user_id) VALUES ('AK1', 's', 'k', 0, ?)")
+            .bind(&tenant.id).execute(&state.storage.db).await.unwrap();
+        sqlx::query("INSERT INTO accounts (id, user_id, kind, email, created_at) VALUES ('acc1', ?, 'google', 'd@example.com', 0)")
+            .bind(&tenant.id).execute(&state.storage.db).await.unwrap();
+
+        let status = admin_delete_user(
+            State(state.clone()),
+            Extension(admin_actor()),
+            Path(tenant.id.clone()),
+        ).await.unwrap_or_else(|e| panic!("remove failed {}: {}", e.0, e.1));
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        for sql in [
+            "SELECT COUNT(*) FROM users WHERE id = ?",
+            "SELECT COUNT(*) FROM buckets WHERE user_id = ?",
+            "SELECT COUNT(*) FROM access_keys WHERE user_id = ?",
+            "SELECT COUNT(*) FROM accounts WHERE user_id = ?",
+        ] {
+            let (n,): (i64,) = sqlx::query_as(sql).bind(&tenant.id)
+                .fetch_one(&state.storage.db).await.unwrap();
+            assert_eq!(n, 0, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_remove_tenant_with_objects_is_blocked() {
+        let state = test_state().await;
+        let tenant = create_tenant(&state, "keeper@example.com").await;
+        sqlx::query("INSERT INTO buckets (name, created_at, user_id) VALUES ('data-b', 0, ?)")
+            .bind(&tenant.id).execute(&state.storage.db).await.unwrap();
+        sqlx::query("INSERT INTO objects (id, bucket, key, size, etag, content_type, last_modified) VALUES ('o1', 'data-b', 'f.txt', 3, 'e', 'text/plain', 0)")
+            .execute(&state.storage.db).await.unwrap();
+
+        let err = admin_delete_user(
+            State(state.clone()),
+            Extension(admin_actor()),
+            Path(tenant.id.clone()),
+        ).await.err().expect("remove with objects must fail");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE id = ?")
+            .bind(&tenant.id).fetch_one(&state.storage.db).await.unwrap();
+        assert_eq!(n, 1, "user must remain after blocked remove");
+    }
+
+    #[tokio::test]
+    async fn admin_remove_root_and_self_are_blocked() {
+        let state = test_state().await;
+        let err = admin_delete_user(
+            State(state.clone()),
+            Extension(admin_actor()),
+            Path("admin".to_string()),
+        ).await.err().expect("root remove must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn duplicate_email_add_is_rejected() {
+        let state = test_state().await;
+        create_tenant(&state, "dup@example.com").await;
+        let err = insert_user(&state, "dup@example.com", "Again", "user", "")
+            .await.err().expect("duplicate email must fail");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE email = 'dup@example.com'")
+            .fetch_one(&state.storage.db).await.unwrap();
+        assert_eq!(n, 1);
     }
 }

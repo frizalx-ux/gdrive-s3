@@ -20,6 +20,8 @@
 	let error = $state('');
 	let query = $state('');
 	let pendingToggle = $state<AdminUser | null>(null);
+	let pendingRemove = $state<AdminUser | null>(null);
+	let removing = $state(false);
 	let newEmail = $state('');
 	let newName = $state('');
 	let newRole = $state<'user' | 'admin'>('user');
@@ -88,6 +90,21 @@
 		} finally {
 			updating = false;
 			pendingToggle = null;
+		}
+	}
+
+	async function removeUser(u: AdminUser) {
+		removing = true;
+		try {
+			await api.del(`/admin/users/${encodeURIComponent(u.id)}`);
+			users = users.filter((x) => x.id !== u.id);
+			toast.success(`${u.email} removed`);
+			stats = await api.get<AdminStats>('/admin/stats');
+		} catch (e) {
+			toast.error((e as Error).message);
+		} finally {
+			removing = false;
+			pendingRemove = null;
 		}
 	}
 
@@ -304,6 +321,9 @@
 										>
 											{u.disabled ? 'Enable' : 'Disable'}
 										</Button>
+										<Button variant="destructive-ghost" size="sm" onclick={() => (pendingRemove = u)}>
+											Remove
+										</Button>
 									{:else}
 										<span class="text-muted-foreground text-xs">Protected</span>
 									{/if}
@@ -346,13 +366,16 @@
 							</div>
 						</dl>
 						{#if u.id !== 'admin' && u.id !== auth.user?.id}
-							<div class="flex justify-end border-t pt-2.5">
+							<div class="flex justify-end gap-2 border-t pt-2.5">
 								<Button
 									variant={u.disabled ? 'outline' : 'destructive-ghost'}
 									size="sm"
 									onclick={() => (u.disabled ? toggleDisabled(u) : (pendingToggle = u))}
 								>
 									{u.disabled ? 'Enable user' : 'Disable user'}
+								</Button>
+								<Button variant="destructive-ghost" size="sm" onclick={() => (pendingRemove = u)}>
+									Remove user
 								</Button>
 							</div>
 						{/if}
@@ -413,3 +436,26 @@
 	</AlertDialog.Content>
 </AlertDialog.Root>
 
+<AlertDialog.Root open={pendingRemove !== null} onOpenChange={(o) => !o && (pendingRemove = null)}>
+	<AlertDialog.Content>
+		<AlertDialog.Header>
+			<AlertDialog.Title>Remove {pendingRemove?.email}?</AlertDialog.Title>
+			<AlertDialog.Description>
+				This permanently deletes the user account, their S3 access keys, empty buckets, and Drive
+				account links. It never deletes files: if the user still owns stored objects, removal is
+				refused — disable them and delete their buckets/objects first. To only block access, use
+				Disable instead.
+			</AlertDialog.Description>
+		</AlertDialog.Header>
+		<AlertDialog.Footer>
+			<AlertDialog.Cancel disabled={removing}>Cancel</AlertDialog.Cancel>
+			<AlertDialog.Action
+				variant="destructive"
+				disabled={removing}
+				onclick={() => pendingRemove && removeUser(pendingRemove)}
+			>
+				{removing ? 'Removing…' : 'Remove user'}
+			</AlertDialog.Action>
+		</AlertDialog.Footer>
+	</AlertDialog.Content>
+</AlertDialog.Root>
