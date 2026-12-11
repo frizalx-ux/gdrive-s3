@@ -19,6 +19,21 @@ pub struct Config {
     pub root_access_key: Option<String>,
     pub root_secret_key: Option<String>,
     pub allow_registration: bool,
+    /// Buckets whose objects may be read (GET/HEAD) without authentication.
+    /// Empty (the default) means every S3 request requires SigV4 auth.
+    pub public_buckets: Vec<String>,
+}
+
+/// Parses `PUBLIC_BUCKETS` (comma-separated bucket names). Names are kept
+/// verbatim (only trimmed): matching is exact and case-sensitive, so a
+/// request for `MUSIC` or `music/../documents` never matches `music`.
+pub fn parse_public_buckets(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn var(name: &str) -> Option<String> {
@@ -71,6 +86,15 @@ impl Config {
             root_secret_key: var("S3_SECRET_KEY"),
             allow_registration: var("ALLOW_REGISTRATION")
                 .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")),
+            public_buckets: {
+                let buckets = parse_public_buckets(var("PUBLIC_BUCKETS").as_deref());
+                if !buckets.is_empty() {
+                    tracing::warn!(
+                        "PUBLIC_BUCKETS set: anonymous GET/HEAD allowed for objects in {buckets:?}"
+                    );
+                }
+                buckets
+            },
         })
     }
 
@@ -80,5 +104,24 @@ impl Config {
 
     pub fn oauth_redirect_uri(&self) -> String {
         format!("{}/api/oauth/callback", self.public_url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_public_buckets;
+
+    #[test]
+    fn public_buckets_parsing() {
+        assert!(parse_public_buckets(None).is_empty());
+        assert!(parse_public_buckets(Some("")).is_empty());
+        assert!(parse_public_buckets(Some(" , ,")).is_empty());
+        assert_eq!(parse_public_buckets(Some("music")), ["music"]);
+        assert_eq!(
+            parse_public_buckets(Some(" music , assets ")),
+            ["music", "assets"]
+        );
+        // Verbatim: no case folding, so matching stays exact.
+        assert_eq!(parse_public_buckets(Some("MUSIC")), ["MUSIC"]);
     }
 }

@@ -42,6 +42,10 @@ struct Ctx {
     headers: HeaderMap,
     payload: Payload,
     chunk_signer: Option<sigv4::ChunkSigner>,
+    /// True only for an anonymous read of an object in a PUBLIC_BUCKETS
+    /// bucket (see `is_anonymous_public_read`). Skips the owner check in
+    /// `get_object`; every other operation still requires authentication.
+    public: bool,
     // Body isn't Sync; the mutex lets &Ctx be held across awaits.
     body: std::sync::Mutex<Option<Body>>,
 }
@@ -229,14 +233,77 @@ async fn authenticate(
     Ok((user_id, user_email, auth.payload(), signer))
 }
 
+/// Query parameters an anonymous public read may carry: the S3
+/// `response-*` header overrides only. Anything else (tagging, uploadId,
+/// list params, presigned-auth params, ...) requires authentication.
+const PUBLIC_QUERY_PARAMS: [&str; 6] = [
+    "response-content-type",
+    "response-content-disposition",
+    "response-content-encoding",
+    "response-content-language",
+    "response-cache-control",
+    "response-expires",
+];
+
+/// Decides whether a request may proceed without SigV4 authentication as
+/// an anonymous read of a public bucket object. Deliberately narrow:
+/// GET/HEAD only, an object key must be present (no bucket listing or
+/// bucket HEAD), the bucket name must match a `PUBLIC_BUCKETS` entry
+/// exactly (case-sensitive, already URL-decoded by `split_target`, so
+/// `music%2f..%2fdocuments` decodes to a non-matching name and
+/// `music/../documents` resolves to bucket `music` with a literal key
+/// that simply does not exist), and the request must carry no
+/// Authorization header and no non-allowlisted query parameter.
+fn is_anonymous_public_read(
+    public_buckets: &[String],
+    method: &Method,
+    bucket: Option<&str>,
+    key: Option<&str>,
+    has_authorization: bool,
+    query: &[(String, String)],
+) -> bool {
+    if public_buckets.is_empty() || has_authorization {
+        return false;
+    }
+    if *method != Method::GET && *method != Method::HEAD {
+        return false;
+    }
+    let (Some(bucket), Some(_key)) = (bucket, key) else {
+        return false;
+    };
+    if !public_buckets.iter().any(|b| b == bucket) {
+        return false;
+    }
+    query
+        .iter()
+        .all(|(k, _)| PUBLIC_QUERY_PARAMS.contains(&k.as_str()))
+}
+
 pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let result = async {
         let (parts, body) = req.into_parts();
-        let (user_id, user_email, payload, chunk_signer) = authenticate(&state, &parts).await?;
         let (bucket, key) = split_target(&state, &parts.headers, &path);
         let query = sigv4::parse_query(parts.uri.query().unwrap_or(""));
+        let public = is_anonymous_public_read(
+            &state.cfg.public_buckets,
+            &parts.method,
+            bucket.as_deref(),
+            key.as_deref(),
+            parts.headers.contains_key(header::AUTHORIZATION),
+            &query,
+        );
+        let (user_id, user_email, payload, chunk_signer) = if public {
+            (
+                "anonymous".to_string(),
+                String::new(),
+                Payload::Unsigned,
+                None,
+            )
+        } else {
+            authenticate(&state, &parts).await?
+        };
         let ctx = Ctx {
             user_id,
             user_email,
@@ -247,6 +314,7 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
             headers: parts.headers,
             payload,
             chunk_signer,
+            public,
             body: std::sync::Mutex::new(Some(body)),
         };
         dispatch(&state, ctx).await
@@ -673,7 +741,12 @@ fn check_conditions(meta: &ObjectMeta, ctx: &Ctx) -> S3Result<Option<Response>> 
 
 async fn get_object(state: &AppState, ctx: &Ctx, bucket: &str, key: &str) -> S3Result<Response> {
     let storage = &state.storage;
-    storage.require_bucket(&ctx.user_id, bucket).await?;
+    // Anonymous public reads were already gated to a PUBLIC_BUCKETS bucket
+    // in `handle`; there is no owner to check. Authenticated reads keep
+    // the exact owner check as before.
+    if !ctx.public {
+        storage.require_bucket(&ctx.user_id, bucket).await?;
+    }
     let meta = storage.head_object(bucket, key).await?;
     if let Some(resp) = check_conditions(&meta, ctx)? {
         return Ok(resp);
@@ -932,7 +1005,64 @@ async fn list_uploads(state: &AppState, user_id: &str, bucket: &str) -> S3Result
 
 #[cfg(test)]
 mod tests {
-    use super::parse_range;
+    use super::{is_anonymous_public_read, parse_range};
+    use axum::http::Method;
+
+    fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn anonymous_public_read_gate() {
+        let buckets = vec!["music".to_string()];
+        let ok = |m: &Method, b: Option<&str>, k: Option<&str>, auth: bool, query: &[(String, String)]| {
+            is_anonymous_public_read(&buckets, m, b, k, auth, query)
+        };
+        // Allowed: plain anonymous GET/HEAD of a public object.
+        assert!(ok(&Method::GET, Some("music"), Some("manifest.json"), false, &[]));
+        assert!(ok(&Method::HEAD, Some("music"), Some("track.mp3"), false, &[]));
+        assert!(ok(
+            &Method::GET,
+            Some("music"),
+            Some("track.mp3"),
+            false,
+            &q(&[("response-content-type", "audio/mpeg")])
+        ));
+        // Writes and other methods never anonymous.
+        for m in [Method::PUT, Method::DELETE, Method::POST, Method::PATCH] {
+            assert!(!ok(&m, Some("music"), Some("track.mp3"), false, &[]), "{m}");
+        }
+        // Other buckets, case variants, traversal-shaped names: no match.
+        assert!(!ok(&Method::GET, Some("documents"), Some("x"), false, &[]));
+        assert!(!ok(&Method::GET, Some("MUSIC"), Some("x"), false, &[]));
+        assert!(!ok(&Method::GET, Some("music/../documents"), Some("x"), false, &[]));
+        assert!(!ok(&Method::GET, Some("music%2f..%2fdocuments"), Some("x"), false, &[]));
+        // No key = bucket listing / bucket HEAD: denied.
+        assert!(!ok(&Method::GET, Some("music"), None, false, &[]));
+        assert!(!ok(&Method::HEAD, Some("music"), None, false, &[]));
+        assert!(!ok(&Method::GET, None, None, false, &[]));
+        // Authenticated requests always take the SigV4 path.
+        assert!(!ok(&Method::GET, Some("music"), Some("x"), true, &[]));
+        // Subresources / presign params are not anonymous.
+        for param in ["tagging", "uploadId", "list-type", "X-Amz-Signature", "acl"] {
+            assert!(
+                !ok(&Method::GET, Some("music"), Some("x"), false, &q(&[(param, "1")])),
+                "{param}"
+            );
+        }
+        // Empty allowlist (default) = current behavior, nothing anonymous.
+        assert!(!is_anonymous_public_read(
+            &[],
+            &Method::GET,
+            Some("music"),
+            Some("x"),
+            false,
+            &[]
+        ));
+    }
 
     #[test]
     fn ranges() {

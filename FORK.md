@@ -44,5 +44,15 @@ published here.
   `frontend/src/routes/+layout.svelte`; without it the layout guard bounced
   returning Google sign-ins to `/login` before the session was stored
 
+
+**Public-read buckets (opt-in)**
+- `PUBLIC_BUCKETS` env var (comma-separated, e.g. `music`): anonymous
+  GET/HEAD of objects in the named buckets only, for serving public
+  assets (fx-studio uses it for a CC0 music library fetched by autopost
+  kits). Writes, bucket listing, subresources, the console, and every
+  other bucket keep full SigV4/session auth; bucket-name matching is
+  exact and case-sensitive. Unset (default) = upstream behavior, every
+  S3 request authenticated (`backend/src/config.rs`, `backend/src/s3.rs`)
+
 Everything else is upstream gdrive-s3, unchanged. Deployment/operations notes
 for the fx-studio instance are kept separately.
