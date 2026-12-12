@@ -867,6 +867,68 @@ impl Storage {
         Ok(())
     }
 
+
+    /// Move/rename an object or a whole prefix within a bucket. Catalog-only:
+    /// chunks reference object id, so Drive files are untouched. One transaction.
+    pub async fn move_objects(
+        self: &Arc<Self>,
+        user_id: &str,
+        bucket: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+    ) -> S3Result<usize> {
+        self.require_bucket(user_id, bucket).await?;
+        validate_key(from)?; validate_key(to)?;
+        if from == to { return Err(S3Error::new(StatusCode::BAD_REQUEST,"InvalidMove","Source and destination are the same.")); }
+        let folder = from.ends_with('/');
+        if folder && to.starts_with(from) {
+            return Err(S3Error::new(StatusCode::BAD_REQUEST,"InvalidMove","Cannot move a folder into itself."));
+        }
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let rows: Vec<(String,String)> = if folder {
+            sqlx::query_as("SELECT id, key FROM objects WHERE bucket=? AND substr(key,1,?)=? ORDER BY key")
+              .bind(bucket).bind(from.len() as i64).bind(from).fetch_all(&mut *tx).await?
+        } else {
+            sqlx::query_as("SELECT id, key FROM objects WHERE bucket=? AND key=?")
+              .bind(bucket).bind(from).fetch_all(&mut *tx).await?
+        };
+        if rows.is_empty() { return Err(S3Error::no_such_key()); }
+        let dest = |key:&str| -> String {
+            if folder { format!("{}{}", to.trim_end_matches('/').to_string()+"/", &key[from.len()..]) }
+            else { to.to_string() }
+        };
+        // Conflict check
+        for (_,key) in &rows {
+            let d = dest(key); validate_key(&d)?;
+            let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM objects WHERE bucket=? AND key=?")
+                .bind(bucket).bind(&d).fetch_optional(&mut *tx).await?;
+            if let Some((eid,)) = exists {
+                if rows.iter().any(|(id,_)| *id==eid) { continue; }
+                if !overwrite {
+                    return Err(S3Error::new(StatusCode::CONFLICT,"DestinationExists",
+                        format!("Destination already exists: {d}")));
+                }
+                let chunks = sqlx::query_as::<_, Chunk>("SELECT size, account_id, file_id FROM chunks WHERE object_id=?")
+                    .bind(&eid).fetch_all(&mut *tx).await?;
+                Self::schedule_gc(&mut tx, &chunks).await?;
+                sqlx::query("DELETE FROM objects WHERE id=?").bind(&eid).execute(&mut *tx).await?;
+            }
+        }
+        // Two-phase rename via temp keys to avoid unique collisions within the set.
+        for (id,_) in &rows {
+            sqlx::query("UPDATE objects SET key=? WHERE id=?")
+                .bind(format!("\u{1}move-{id}")).bind(id).execute(&mut *tx).await?;
+        }
+        for (id,key) in &rows {
+            sqlx::query("UPDATE objects SET key=?, last_modified=? WHERE id=?")
+                .bind(dest(key)).bind(now()).bind(id).execute(&mut *tx).await?;
+        }
+        let n = rows.len();
+        tx.commit().await?;
+        Ok(n)
+    }
+
     pub async fn copy_object(
         self: &Arc<Self>,
         user_id: &str,
@@ -1639,5 +1701,31 @@ mod tests {
         assert_eq!(bob_bytes, 0);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn move_file_folder_conflict_subtree_and_cross_tenant() {
+        let (storage,_dir)=setup_test_storage().await;
+        seed_user_with_local_account(&storage,"alice","alice@example.com").await;
+        seed_user_with_local_account(&storage,"bob","bob@example.com").await;
+        storage.create_bucket("alice","bkt").await.unwrap();
+        storage.put_object("alice","bkt","a/f.txt",3,body(b"abc"),None,plain()).await.unwrap();
+        storage.put_object("alice","bkt","a/g.txt",3,body(b"def"),None,plain()).await.unwrap();
+        storage.put_object("alice","bkt","exists.txt",1,body(b"x"),None,plain()).await.unwrap();
+        // folder prefix move
+        assert_eq!(storage.move_objects("alice","bkt","a/","projects/a/",false).await.unwrap(),2);
+        assert!(storage.head_object("bkt","projects/a/f.txt").await.is_ok());
+        // conflict 409
+        let e=storage.move_objects("alice","bkt","projects/a/f.txt","exists.txt",false).await.unwrap_err();
+        assert_eq!(e.status,StatusCode::CONFLICT);
+        // overwrite ok
+        storage.move_objects("alice","bkt","projects/a/f.txt","exists.txt",true).await.unwrap();
+        // subtree refuse
+        let e=storage.move_objects("alice","bkt","projects/","projects/inner/",false).await.unwrap_err();
+        assert_eq!(e.status,StatusCode::BAD_REQUEST);
+        // cross-tenant denied
+        assert!(storage.move_objects("bob","bkt","exists.txt","y.txt",false).await.is_err());
+        // missing source
+        assert!(storage.move_objects("alice","bkt","nope.txt","y.txt",false).await.is_err());
     }
 }

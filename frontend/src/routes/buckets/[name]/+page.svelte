@@ -41,6 +41,9 @@
 	let creatingFolder = $state(false);
 	let toDelete = $state<{ key: string; folder: boolean } | null>(null);
 	let deleting = $state(false);
+	let toMove = $state<{ key: string; folder: boolean } | null>(null);
+	let moveDest = $state('');
+	let moving = $state(false);
 	let detailItem = $state<ObjectItem | null>(null);
 
 	const dragging = $derived(dragDepth > 0);
@@ -251,6 +254,22 @@
 		} catch (e) {
 			toast.error((e as Error).message);
 		}
+	}
+
+
+	function openMove(key: string, folder: boolean) { toMove = { key, folder }; moveDest = key; }
+	async function doMove(overwrite = false) {
+		if (!toMove || !moveDest.trim()) return;
+		moving = true;
+		try {
+			const r = await api.post<{ moved: number }>(`/buckets/${encodeURIComponent(bucket)}/move`, { from: toMove.key, to: moveDest.trim(), overwrite });
+			toast.success(`Moved ${r.moved} object(s) to ${moveDest.trim()}`);
+			toMove = null; await load();
+		} catch (e) {
+			const msg = (e as Error).message;
+			if (!overwrite && msg.includes('already exists') && window.confirm(msg + '\nOverwrite destination?')) { moving = false; return doMove(true); }
+			toast.error(msg);
+		} finally { moving = false; }
 	}
 
 	async function remove() {
@@ -482,6 +501,7 @@
 								<Table.Cell class="hidden lg:table-cell"></Table.Cell>
 								<Table.Cell></Table.Cell>
 								<Table.Cell class="text-right">
+									<Button variant="ghost" size="sm" onclick={() => openMove(p, true)}>Move</Button>
 									<Button variant="destructive-ghost" size="sm" onclick={() => (toDelete = { key: p, folder: true })}>
 										Delete
 									</Button>
@@ -514,6 +534,7 @@
 										</Button>
 									{/if}
 									<Button variant="ghost" size="sm" onclick={() => download(o)}>Download</Button>
+									<Button variant="ghost" size="sm" onclick={() => openMove(o.key, false)}>Move</Button>
 										<Button
 											variant="ghost"
 											size="icon-sm"
@@ -763,6 +784,22 @@
 				</Button>
 			</Dialog.Footer>
 		</form>
+	</Dialog.Content>
+</Dialog.Root>
+
+
+<Dialog.Root open={toMove !== null} onOpenChange={(o) => !o && (toMove = null)}>
+	<Dialog.Content class="sm:max-w-lg">
+		<Dialog.Header><Dialog.Title>Move / rename {toMove?.folder ? 'folder' : 'object'}</Dialog.Title></Dialog.Header>
+		<div class="space-y-2">
+			<Label for="move-dest">Destination key{toMove?.folder ? ' (folder prefix)' : ''}</Label>
+			<Input id="move-dest" bind:value={moveDest} class="font-mono" />
+			<p class="text-muted-foreground text-xs">From <span class="font-mono break-all">{toMove?.key}</span>. Existing destinations ask before overwriting.</p>
+		</div>
+		<Dialog.Footer>
+			<Button type="button" variant="outline" onclick={() => (toMove = null)}>Cancel</Button>
+			<Button type="button" variant="brand" disabled={moving || !moveDest.trim()} onclick={() => doMove()}>{moving ? 'Moving…' : 'Move'}</Button>
+		</Dialog.Footer>
 	</Dialog.Content>
 </Dialog.Root>
 

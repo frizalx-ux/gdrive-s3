@@ -207,6 +207,7 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/buckets/{bucket}/objects",
             get(list_objects).post(upload_object).delete(delete_object),
         )
+        .route("/buckets/{bucket}/move", post(move_object))
         .route("/buckets/{bucket}/download-link", post(download_link))
         .route("/buckets/{bucket}/preview-link", post(preview_link))
         .route("/keys", get(list_keys).post(create_key))
@@ -1166,6 +1167,20 @@ async fn delete_object(
             .await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+
+#[derive(Deserialize)]
+struct MoveBody { from: String, to: String, #[serde(default)] overwrite: bool }
+
+async fn move_object(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path(bucket): Path<String>,
+    Json(body): Json<MoveBody>,
+) -> ApiResult<Json<Value>> {
+    let moved = state.storage.move_objects(&user.id,&bucket,&body.from,&body.to,body.overwrite).await?;
+    Ok(Json(json!({ "moved": moved, "from": body.from, "to": body.to })))
 }
 
 fn download_purpose(bucket: &str, key: &str) -> String {
